@@ -1,6 +1,6 @@
 # Misbeh
 <p align="center">
-  <img src="./misbeh-avatar.svg" alt="Misbeh logo" width="100" />
+  <img src="./misbeh-avatar.png" alt="Misbeh logo" width="100" />
 </p>
 ---
 
