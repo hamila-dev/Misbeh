@@ -2,6 +2,7 @@
 <p align="center">
   <img src="./misbeh-avatar.png" alt="Misbeh logo" width="100" />
 </p>
+
 ---
 
 ## Overview
@@ -9,6 +10,8 @@
 Misbeh is an AI-powered assistant designed to structure, manage, and retrieve professional information.
 
 It builds a knowledge base from user conversations, projects, skills, experience, and professional documents. The long-term goal is to use this information through Retrieval-Augmented Generation (RAG) to provide context-aware assistance.
+
+**Available now (Q1):** a conversation in English, French or Arabic becomes a short professional profile, which the user can edit, approve or reject.
 
 **Core principle:** AI proposes. The user approves. Only approved information is persisted.
 
@@ -18,16 +21,28 @@ It builds a knowledge base from user conversations, projects, skills, experience
 
 ```mermaid
 flowchart TD
-    U[User] --> API[FastAPI]
+    U[User] --> API[FastAPI<br/>sign-in, limits]
     API --> CM[Conversation Manager]
-    CM --> EX[Information Extractor]
-    EX --> GD[Gap Detector]
-    GD --> DG[Draft Generator]
+    CM --> EX[Information Extractor<br/>AI, facts with quotes]
+    EX --> CK{Quote really said<br/>by the user?}
+    CK -->|No| X[Dropped]
+    CK -->|Yes| GD[Gap Detector<br/>plain code]
+    GD -->|Something missing| Q[Next question]
+    Q --> U
+    GD -->|Complete| DG[Draft Generator<br/>AI]
     DG --> AP[Approval Service]
-    AP -->|Approved| DB[(PostgreSQL)]
-    AP -->|Rejected| LOG[Decision Log]
-    DB --> LOG
+    AP -->|Edited| AP
+    AP -->|Approved| DB[(PostgreSQL<br/>profile)]
+    AP -->|Rejected| Q
+    AP --> LOG[Decision Log]
 ```
+
+How the core principle is enforced in code:
+
+- **One door to the profile.** Only the approve action writes to it, and it saves exactly the version the user was looking at.
+- **No fact without proof.** The model must copy the user's own words for each fact. If the quote is not in the conversation, the fact is dropped.
+- **No invented numbers.** A draft with a year or a figure the user never gave is refused.
+- **A failure saves nothing.** If the model does not answer, the conversation stays as it was and the user can send again.
 
 ### Target Architecture — With RAG
 
@@ -43,44 +58,51 @@ flowchart TD
     ING --> KB
 ```
 
-The RAG pipeline is a planned extension, not part of the initial Q1 MVP.
+The RAG pipeline is a planned extension. It is not built yet.
 
 ## Data Model
 
 ```mermaid
 erDiagram
     USER ||--o{ CONVERSATION : has
-    USER ||--|| PROFILE : owns
+    USER ||--o| PROFILE : owns
+    USER ||--o{ DAILY_USAGE : counts
     CONVERSATION ||--o{ MESSAGE : contains
     CONVERSATION ||--o{ PROFILE_DRAFT : generates
-    PROFILE ||--o{ PROFILE_DRAFT : updated_by
+    PROFILE |o--o{ PROFILE_DRAFT : updated_by
     CONVERSATION ||--o{ DECISION_EVENT : records
 
     USER {
         uuid id PK
+        string subject UK
     }
     PROFILE {
         uuid id PK
         uuid user_id FK
         text who_i_am
         text what_im_looking_for
+        array intent_tags
     }
     CONVERSATION {
         uuid id PK
         uuid user_id FK
         string status
+        string language
     }
     MESSAGE {
         uuid id PK
         uuid conversation_id FK
+        int position
         string role
         text content
     }
     PROFILE_DRAFT {
         uuid id PK
         uuid conversation_id FK
+        uuid profile_id FK
         jsonb content
         string status
+        int version
     }
     DECISION_EVENT {
         uuid id PK
@@ -88,56 +110,69 @@ erDiagram
         string event_type
         jsonb details
     }
+    DAILY_USAGE {
+        uuid user_id PK
+        date day PK
+        int messages
+    }
 ```
 
 ## Profile Schema
 
-Example of the structured profile draft exchanged between application components:
+A draft, as `GET /conversations/{id}/draft` returns it:
 
 ```json
 {
-  "who_i_am": "Computer Science student interested in AI and software development.",
-  "what_im_looking_for": "AI engineering and software development opportunities.",
-  "intent_tags": [
-    "artificial-intelligence",
-    "software-development"
-  ],
-  "status": "pending_approval"
+  "id": "0b6c5d0e-6f0e-4c0f-9d59-0f6f5d1f2a11",
+  "conversation_id": "5a1f0c1c-3c0b-4f0e-8f1d-7f3d1b7c9e22",
+  "status": "pending_approval",
+  "version": 1,
+  "content": {
+    "who_i_am": "Computer Science student interested in AI and software development.",
+    "what_im_looking_for": "AI engineering and software development opportunities.",
+    "intent_tags": ["artificial-intelligence", "software-development"]
+  },
+  "created_at": "2026-12-15T10:00:00Z"
 }
 ```
 
-The application validates generated data before it can be approved and persisted.
+The same rules check the model's drafts, the user's edits and the content being approved.
 
 ## Technology Stack
 
 | Component | Technology |
 |---|---|
-| Backend | Python, FastAPI |
+| Backend | Python 3.13, FastAPI |
 | Validation | Pydantic |
-| Database | PostgreSQL |
+| Database | PostgreSQL, SQLAlchemy, Alembic |
+| AI integration | Model adapter for any OpenAI-compatible API (Ollama by default) |
+| Sign-in | Tokens from any OpenID Connect provider |
+| Testing | Pytest on a real PostgreSQL |
+| API documentation | OpenAPI / Swagger |
 | Vector database | ChromaDB / Qdrant (planned) |
 | Embeddings | Model adapter (planned) |
-| AI integration | Model adapter |
 | Orchestration | LangGraph (planned) |
-| Testing | Pytest |
-| API documentation | OpenAPI / Swagger |
 
 ## API Design
 
 | Method | Endpoint | Description |
 |---|---|---|
 | POST | `/conversations` | Create conversation |
-| POST | `/conversations/{id}/messages` | Send message |
-| GET | `/conversations/{id}` | Get conversation |
+| POST | `/conversations/{id}/messages` | Send message; returns the next question or a draft |
+| GET | `/conversations/{id}` | Get conversation and its decisions |
 | GET | `/conversations/{id}/draft` | Get generated draft |
 | PATCH | `/drafts/{id}` | Edit draft |
 | POST | `/drafts/{id}/approve` | Approve draft |
-| POST | `/drafts/{id}/reject` | Reject draft |
+| POST | `/drafts/{id}/reject` | Reject draft, with an optional reason |
 | GET | `/profiles/{id}` | Get approved profile |
+| GET | `/me` | Where the user left off |
+| DELETE | `/me` | Erase the user and all their data |
+
+Every call needs `Authorization: Bearer <token>`. Editing, approving and rejecting also need the draft's `version`, so nobody approves a text they have not seen.
 
 ## Roadmap
 
-- [ ] **Q1 — Conversational profile creation:** extraction, validation, drafts, approval, persistence.
+- [x] **Q1 — Conversational profile creation:** extraction, validation, drafts, approval, persistence.
 - [ ] **Q2 — Knowledge base & Live RAG:** document ingestion, embeddings, semantic retrieval, grounded responses.
 - [ ] **Q3 — Workflow orchestration:** multi-step workflows with LangGraph.
 - [ ] **Q4 — Evaluation:** extraction accuracy, retrieval relevance, groundedness.
@@ -152,19 +187,41 @@ The application validates generated data before it can be approved and persisted
 - Traceable decisions and state transitions.
 - Retrieval grounded in approved information.
 
-## Development
+## Run it locally
 
-The initial implementation is backend-focused.
+With Docker and [Ollama](https://ollama.com):
 
 ```bash
-uv sync
-uv run fastapi dev app/main.py
-uv run pytest
+ollama pull llama3.2
+docker compose up --build
 ```
 
-API documentation: `http://127.0.0.1:8000/docs`
+Or without Docker for the app, using [uv](https://docs.astral.sh/uv/):
 
-*Commands assume the corresponding project structure and dependencies are implemented.*
+```bash
+docker compose up -d db
+uv sync
+uv run alembic upgrade head
+uv run uvicorn --factory misbeh.main:create_app
+```
+
+Open `http://127.0.0.1:8000/docs`, choose **Authorize**, and enter `dev-token-amira` or `dev-token-karim`. These test users work only in development.
+
+To use another model, set `MISBEH_LLM_BASE_URL`, `MISBEH_LLM_API_KEY` and `MISBEH_LLM_MODEL`. All settings are in [`.env.example`](.env.example). Small local models are fine for trying it out, but they follow the rules less well: expect more repeated questions.
+
+## Development
+
+```bash
+uv run prek install                        # git hooks, once
+uv run ruff format . && uv run ruff check .
+uv run ty check
+uv run pytest                              # needs the database: docker compose up -d db
+uv run pytest evals -m eval --no-cov       # answer quality, with your real model
+```
+
+- [Deploy it](docs/DEPLOY.md)
+- [Why it is built this way](docs/decisions/0001-main-choices.md)
+- [Report a security problem](SECURITY.md)
 
 ---
 
