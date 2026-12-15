@@ -1,0 +1,41 @@
+# Local run: docker compose up --build
+# The model is the Ollama on your own computer: ollama pull llama3.2
+# For real use, see deploy/compose.prod.yaml.
+x-misbeh: &misbeh
+  build: .
+  environment:
+    MISBEH_LOG_JSON: "false"
+    MISBEH_DATABASE_URL: postgresql+asyncpg://app:app@db:5432/app
+    MISBEH_LLM_BASE_URL: ${MISBEH_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+    MISBEH_LLM_API_KEY: ${MISBEH_LLM_API_KEY:-ollama}
+    MISBEH_LLM_MODEL: ${MISBEH_LLM_MODEL:-llama3.2}
+  extra_hosts: ["host.docker.internal:host-gateway"]
+
+services:
+  app:
+    <<: *misbeh
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  migrate:
+    <<: *misbeh
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app # local only
+      POSTGRES_DB: app
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["db-data:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  db-data:

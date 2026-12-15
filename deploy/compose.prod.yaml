@@ -1,0 +1,59 @@
+# Production on one machine: HTTPS (Caddy), Misbeh and PostgreSQL.
+#
+#   docker compose --env-file .env -f deploy/compose.prod.yaml up -d --build
+#
+# Needs .env in the project folder. It is not in Git.
+name: misbeh
+
+x-misbeh: &misbeh
+  build: ..
+  env_file: [../.env]
+  environment:
+    MISBEH_ENVIRONMENT: prod
+    MISBEH_DATABASE_URL: postgresql+asyncpg://misbeh:${POSTGRES_PASSWORD:?set it in .env}@db:5432/misbeh
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      MISBEH_DOMAIN: ${MISBEH_DOMAIN:?set it in .env, for example api.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      app: { condition: service_healthy }
+
+  app:
+    <<: *misbeh
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  migrate:
+    <<: *misbeh
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: misbeh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: misbeh
+    volumes: ["db-data:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U misbeh -d misbeh"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  caddy-data:
+  db-data:
